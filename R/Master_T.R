@@ -172,11 +172,138 @@ view(data)
 
 names(growthAnalysis$pars)
 
+######################################################################################################test 
+source("R/Compare_heatmaps.R")
+layout <- make_layout(data, ref_temp = 43, ref_rep = 1)
 
+nrow(layout)                                              # one row per assigned well
+sum(is.na(layout$mutant_ID))                              # expect 0
+dplyr::count(layout, Well) |> dplyr::filter(n > 1)        # expect 0 rows
 
+nb_pars <- analyse_person(
+  c("data_others/RIFRxT_37c_rep1_NB.csv", "data_others/RIFRxT_43c_rep1_NB.csv"),
+  person = "NB", layout = layout, template = data)
 
+vp_pars <- analyse_person(
+  "data_others/RIFRxT_43c_rep1_VP.csv",
+  person = "VP", layout = layout, template = data)
 
+compare_dat <- bind_rows(
+  summarise_for_compare(growthAnalysis$pars, "Me", temps = c(37, 43)),
+  summarise_for_compare(nb_pars, "NB", temps = c(37, 43)),
+  summarise_for_compare(vp_pars, "VP", temps = c(37, 43))
+)
 
+# side-by-side values: rows = Me / NB / VP, one block per temperature, A/B tags per medium
+plot_heatmap_compare(compare_dat, "plots/compare_mumax_heatmap.pdf",  metric = "mumax")
+plot_heatmap_compare(compare_dat, "plots/compare_maxOD_heatmap.pdf",  metric = "max_od")
+
+# difference heat maps: NB − Me and VP − Me (red = they're higher than you)
+plot_heatmap_compare(compare_dat, "plots/compare_mumax_diff.pdf", metric = "mumax",  display = "difference")
+plot_heatmap_compare(compare_dat, "plots/compare_maxOD_diff.pdf", metric = "max_od", display = "difference")
+
+source("R/Compare_stats.R")
+
+stats <- compare_people_stats(
+  pars_list = list(Me = growthAnalysis$pars, NB = nb_pars, VP = vp_pars),
+  temps = c(37, 43)
+)
+
+print(stats$tests, n = Inf)
+write_xlsx(stats$tests, "growth_comparison_stats.xlsx")
+
+#NB
+
+compare_temperatures <- function(pars, person = "NB",
+                                 temp_a = 37, temp_b = 43,
+                                 params = c("mumax", "maxOD"),
+                                 alpha = 0.05) {
+  
+  dat <- pars |>
+    dplyr::mutate(SetTemperature = as.numeric(as.character(SetTemperature))) |>
+    dplyr::filter(SetTemperature %in% c(temp_a, temp_b)) |>
+    dplyr::mutate(dplyr::across(c(mumax, maxOD), ~ ifelse(is.finite(.x), .x, NA_real_))) |>
+    dplyr::group_by(mutant_ID, growth_medium, SetTemperature) |>
+    dplyr::summarise(mumax = mean(mumax, na.rm = TRUE),
+                     maxOD = mean(maxOD, na.rm = TRUE), .groups = "drop") |>
+    dplyr::mutate(dplyr::across(c(mumax, maxOD), ~ ifelse(is.finite(.x), .x, NA_real_))) |>
+    tidyr::pivot_longer(c(mumax, maxOD), names_to = "param", values_to = "value") |>
+    dplyr::filter(param %in% params)
+  
+  # one row per strain, with the two temperatures side by side
+  paired <- dat |>
+    dplyr::mutate(SetTemperature = ifelse(SetTemperature == temp_a, "val_a", "val_b")) |>
+    tidyr::pivot_wider(names_from = SetTemperature, values_from = value) |>
+    dplyr::filter(!is.na(val_a), !is.na(val_b))
+  
+  run_test <- function(d) {
+    n <- nrow(d)
+    out <- tibble::tibble(n = n, mean_a = NA_real_, mean_b = NA_real_, mean_diff = NA_real_,
+                          pct_change = NA_real_, method = NA_character_, p.value = NA_real_,
+                          spearman_rho = NA_real_, spearman_p = NA_real_)
+    if (n < 5) return(out)
+    
+    diffs  <- d$val_b - d$val_a
+    normal <- tryCatch(shapiro.test(diffs)$p.value > alpha, error = function(e) FALSE)
+    if (normal) {
+      p <- t.test(d$val_b, d$val_a, paired = TRUE)$p.value;  m <- "Paired t-test"
+    } else {
+      p <- suppressWarnings(wilcox.test(d$val_b, d$val_a, paired = TRUE, exact = FALSE))$p.value
+      m <- "Wilcoxon signed-rank"
+    }
+    ct <- suppressWarnings(cor.test(d$val_a, d$val_b, method = "spearman", exact = FALSE))
+    
+    tibble::tibble(n = n, mean_a = mean(d$val_a), mean_b = mean(d$val_b),
+                   mean_diff = mean(diffs), pct_change = 100 * mean(diffs) / mean(d$val_a),
+                   method = m, p.value = p,
+                   spearman_rho = unname(ct$estimate), spearman_p = ct$p.value)
+  }
+  
+  tests <- paired |>
+    dplyr::group_by(param, growth_medium) |>
+    dplyr::group_modify(~ run_test(.x)) |>
+    dplyr::ungroup() |>
+    dplyr::group_by(param) |>
+    dplyr::mutate(p.adj = p.adjust(p.value, method = "BH")) |>
+    dplyr::ungroup() |>
+    dplyr::mutate(person = person, comparison = paste0(temp_b, "°C vs ", temp_a, "°C"),
+                  sig_label = dplyr::case_when(is.na(p.adj) ~ NA_character_,
+                                               p.adj < 0.001 ~ "***", p.adj < 0.01 ~ "**",
+                                               p.adj < 0.05 ~ "*", TRUE ~ "ns")) |>
+    dplyr::select(person, comparison, dplyr::everything())
+  
+  strain_changes <- paired |>
+    dplyr::mutate(diff = val_b - val_a, log2_ratio = log2(val_b / val_a)) |>
+    dplyr::rename(!!paste0("at_", temp_a) := val_a, !!paste0("at_", temp_b) := val_b) |>
+    dplyr::arrange(param, growth_medium, dplyr::desc(abs(log2_ratio)))
+  
+  list(tests = tests, strain_changes = strain_changes)
+}
+
+nb_temp <- compare_temperatures(nb_pars, person = "NB", temp_a = 37, temp_b = 43)
+
+print(nb_temp$tests, n = Inf)
+nb_temp$strain_changes |> print(n = 20)    # strains that changed most
+
+write_xlsx(nb_temp$tests, "NB_37_vs_43_stats.xlsx")
+
+plot_heatmap_compare(compare_dat, "plots/NB_37_vs_43_mumax.pdf",  metric = "mumax", people = "NB")
+plot_heatmap_compare(compare_dat, "plots/NB_37_vs_43_maxOD.pdf",  metric = "max_od", people = "NB")
+
+# wrap NB's results the way plot_facet_wrap expects, turning failed fits (-Inf) into NA
+nb_growth <- list(
+  pars = nb_pars |>
+    dplyr::mutate(dplyr::across(c(maxOD, mumax), ~ ifelse(is.finite(.x), .x, NA_real_)))
+)
+
+# maxOD, LB (A) and M9gluc (B)
+plot_facet_wrap(nb_growth, "plots/NB_37_43_maxOD_facetplot.pdf")
+
+# mumax
+plot_facet_wrap(nb_growth, "plots/NB_37_43_mumax_facetplot.pdf", metric = "mumax")
+
+# single medium if you want it
+plot_facet_wrap(nb_growth, "plots/NB_37_43_maxOD_LB.pdf", growth_media = "LB")
 
 
 
